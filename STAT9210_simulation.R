@@ -1,0 +1,324 @@
+#===============================================================================
+# R code for Final Project of STAT 9210: Observational Studies
+# Comparing Methods in Estimating Average Treatment Effect 
+# in Observational Studies for Binary Outcomes: A Simulation Study
+#===============================================================================
+
+library(tidyverse)
+library(survey)
+library(doParallel)
+library(foreach)
+
+
+
+#---------- Simulation set up: Function to generate data
+#===============================================================================
+
+genData <- function(n, sen = "small") {
+    u    <- rnorm(n, 1, 1)
+    x1   <- rbinom(n, size=1, prob = plogis(-2 + 0.25*u))
+    x2   <- 1 + 0.5*u + rnorm(n, 0, 0.1)
+    x3   <- rnorm(n, 1, 1)
+    # Set up treatment A and outcome Y under different scenarios
+    if (sen == "small") {
+        A    <- rbinom(n, size=1, prob = plogis(-2 + x1 + 0.5*x3))
+        Y_1  <- rbinom(n, size=1, prob = plogis(-2 + 1 + x1)) # Y(1)
+        Y_0  <- rbinom(n, size=1, prob = plogis(-2 + 0 + x1)) # Y(0)
+    } else if (sen == "medium") {
+        A    <- rbinom(n, size=1, prob = plogis(-2 + x1 + 0.5*x3))
+        Y_1  <- rbinom(n, size=1, prob = plogis(-2 + 1 + x1 + 0.5*x3)) # Y(1)
+        Y_0  <- rbinom(n, size=1, prob = plogis(-2 + 0 + x1 + 0.5*x3)) # Y(0)
+    } else {
+        A    <- rbinom(n, size=1, prob = plogis(-2 + x1 + 0.5*x3 + 0.5*x2))
+        Y_1  <- rbinom(n, size=1, prob = plogis(-2 + 1 + x1 + 0.5*x3 + 0.8*x2)) # Y(1)
+        Y_0  <- rbinom(n, size=1, prob = plogis(-2 + 0 + x1 + 0.5*x3 + 0.8*x2)) # Y(0)
+    }
+    # Observed outcome
+    Y <- Y_1*A + Y_0*(1 - A)
+    
+    # Return data.frame
+    return(data.frame(x1, x2, x3, A, Y, Y_1, Y_0)) # not include U to indicate unobserved variable
+}
+
+
+#---------- Test bias for 3 scenarios (i.e., bias with no adjustment)
+# Small confounding
+set.seed(12345)
+df_small  <- genData(n = 5000, sen = "small")
+trueATE_s <- mean(df_small$Y_1 - df_small$Y_0);trueATE_s 
+biasATE_s <- mean(df_small$Y[df_small$A==1]) - mean(df_small$Y[df_small$A==0]); biasATE_s
+# biasATE_s - trueATE_s
+
+# Medium confounding
+df_medium <- genData(n = 5000, sen = "medium")
+trueATE_m <- mean(df_medium$Y_1 - df_medium$Y_0);trueATE_m 
+biasATE_m <- mean(df_medium$Y[df_small$A==1]) - mean(df_small$Y[df_medium$A==0]); biasATE_m
+# biasATE_m - trueATE_m
+
+# large confounding
+df_large  <- genData(n = 5000, sen = "large")
+trueATE_l <- mean(df_large$Y_1 - df_large$Y_0);trueATE_l 
+trueRR_l  <-  mean(df_large$Y_1)/mean(df_large$Y_0);trueRR_l 
+biasATE_l <- mean(df_large$Y[df_small$A==1]) - mean(df_small$Y[df_large$A==0]); biasATE_l
+# biasATE_l - trueATE_l
+
+
+biasATE_s - trueATE_s; biasATE_m - trueATE_m; biasATE_l - trueATE_l
+
+
+#---------- Compare different methods
+#===============================================================================
+doSimulation <- function(n, sen = "small") {
+    if (sen == "small") {
+        data     <- genData(n = n, sen = "small")
+        formula1 <- Y ~  x1 
+        formula2 <- Y ~  A + x1
+        formula3 <- A ~  x1
+    } else if (sen == "medium") {
+        data     <- genData(n = n, sen = "medium")
+        formula1 <- Y ~  x1 + x3
+        formula2 <- Y ~  A + x1 + x3
+        formula3 <- A ~  x1 + x3
+    } else if (sen == "large") {
+        data     <- genData(n = n, sen = "large")
+        formula1 <- Y ~  x1 + x2 + x3
+        formula2 <- Y ~  A + x1 + x2 + x3
+        formula3 <- A ~  x1 + x2 + x3
+    } else if (sen == "large2") {
+        data      <- genData(n = n, sen = "large")
+        formula1  <- Y ~  x1 + x2 + x3     # Model correctly specified
+        formula2  <- Y ~  A + x1 + x2 + x3 # Model correctly specified
+        formula3  <- A ~  x1 + x2 + x3     # Model correctly specified
+        formula1f <- Y ~  1     # For model misspecification
+        formula2f <- Y ~  A     # For model misspecification
+        formula3f <- A ~  1     # For model misspecification
+    }
+    
+    #--- True ATE and RR
+    trueATE  <- mean(data$Y_1 - data$Y_0)
+    
+    
+    #--- No adjustment bias
+    max_bias_ATE <- mean(data$Y[data$A==1]) - mean(data$Y[data$A==0])
+    
+    
+    #--- Regression adjustment
+    # Create function for Regression adjustment (later for bootstrap CI)
+    reg_adj_f <- function(data, indices) {
+        dat   <- data[indices,]
+        if (sen == "large2") {
+            reg_mod <- glm(formula2f, family = poisson(link="log"), data = data) # Model misspecification
+        } else {
+            reg_mod <- glm(formula2, family = poisson(link="log"), data = data) # Model correctly specified
+        }
+        Y1    <- predict(reg_mod, newdata=data.frame(A = 1, df_large[, c("x1", "x2", "x3")]), type="response")
+        Y0    <- predict(reg_mod, newdata=data.frame(A = 0, df_large[, c("x1", "x2", "x3")]), type="response")
+        ATE   <- mean((Y1) - mean(Y0))
+        return(ATE)
+    }
+    
+    reg_adj <- reg_adj_f(data, indices=1:nrow(data))
+    
+    #--- Non-parametric G-formula
+    # Create function for G-formula (later for bootstrap CI)
+    if (sen == "small") {
+        nonpar_gform_f <- function(data, indices) {
+            dat  <- data[indices,]
+            pr.l <- prop.table(table(dat$x1))
+            # ATE  <- ((mean(dat$Y[dat$A==1 & dat$x1==1]) - mean(dat$Y[dat$A==0 & dat$x1==1]))*pr.l[[2]]) + 
+            #     (mean(dat$Y[dat$A==1 & dat$x1==0]) - mean(dat$Y[dat$A==0 & dat$x1==0]))*pr.l[[1]]
+            Y1    <- mean(dat$Y[dat$A==1 & dat$x1==1])*pr.l[[2]] + mean(dat$Y[dat$A==1 & dat$x1==0])*pr.l[[1]]
+            Y0    <- mean(dat$Y[dat$A==0 & dat$x1==1])*pr.l[[2]] + mean(dat$Y[dat$A==0 & dat$x1==0])*pr.l[[1]]
+            ATE   <- Y1 - Y0
+            return(ATE)
+        }
+        nonpar_gform <- nonpar_gform_f(data, indices=1:nrow(data))
+        # # bootstrap CI
+        # nonpar_gform_boot <- boot.ci(boot(data, nonpar_gform, 1000), type = "perc", conf = 0.95) 
+        # nonpar_gform_ATE_CI <- c(nonpar_gform_boot$percent[4], nonpar_gform_boot$percent[5])
+    } else {
+        nonpar_gform <- NA
+    }
+    
+    
+    
+    #--- Parametric G-formula
+    par_gform_f <- function(data, indices) {
+        dat   <- data[indices,]
+        if (sen == "large2") {
+            glm1  <- glm(formula1f, family="binomial", data=dat[dat$A==1,]) # Model misspecification
+            glm2  <- glm(formula1f, family="binomial", data=dat[dat$A==0,]) # Model misspecification
+        } else {
+            glm1  <- glm(formula1, family="binomial", data=dat[dat$A==1,])  # Model correctly specified
+            glm2  <- glm(formula1, family="binomial", data=dat[dat$A==0,])  # Model correctly specified
+        }
+        Y1    <- predict(glm1, newdata=data.frame(A = 1, dat[, c("x1", "x2", "x3")]), type="response")
+        Y0    <- predict(glm2, newdata=data.frame(A = 0, dat[, c("x1", "x2", "x3")]), type="response")
+        ATE   <- mean((Y1) - mean(Y0))
+        return(ATE)
+    }
+    
+    par_gform <- par_gform_f(data, indices=1:nrow(data))
+    
+    
+    #--- IPW
+    iptw_f <- function(data, indices) {
+        dat    <-  data[indices,]
+        if (sen == "large2") {
+            ps_mod <- glm(formula3f, data=dat, family="binomial") # Model misspecification
+        } else {
+            ps_mod <- glm(formula3, data=dat, family="binomial") # Model correctly specified
+        }
+        pscore <- ifelse(dat$A == 0, 1 - predict(ps_mod, type = "response"), predict(ps_mod, type = "response"))
+        dat$w  <- 1/pscore
+        # ATE    <- mean(dat$w*as.numeric(dat$A==1)*dat$Y) - mean(dat$w*as.numeric(dat$A==0)*dat$Y)
+        Y1     <- mean(dat$w*as.numeric(dat$A==1)*dat$Y)
+        Y0     <- mean(dat$w*as.numeric(dat$A==0)*dat$Y)
+        ATE    <- Y1 - Y0
+        return(ATE)
+    }
+    
+    IPW <- iptw_f(data, indices=1:nrow(data))
+    
+    
+    
+    #--- Double-robust methods 
+    # For misspecification of treatment assignment (i.e., unbias estimate)
+    double_robust_A <- function(data, indices) {
+        dat    <-  data[indices,]
+        # Pscore\
+        if (sen == "large2") {
+            ps_mod <- glm(formula3f, data=dat, family="binomial") # Model misspecification
+        } else {
+            ps_mod <- glm(formula3, data=dat, family="binomial") # Model correctly specified
+        }
+        pscore <- ifelse(dat$A == 0, 1 - predict(ps_mod, type = "response"), predict(ps_mod, type = "response"))
+        dat$w  <- 1/pscore
+        # g-formula + IPW (using Horvitz-Thompson estimator with sampling weights)
+        glm1   <- svyglm(formula1, family="quasibinomial", design = svydesign(~ 1, weights = ~ dat$w[dat$A==1], data = dat[dat$A==1,]))
+        glm2   <- svyglm(formula1, family="quasibinomial", design = svydesign(~ 1, weights = ~ dat$w[dat$A==0], data = dat[dat$A==0,]))
+        Y1     <- predict(glm1, newdata = data.frame(A = 1, dat[, c("x1", "x2", "x3")]), type="response")
+        Y0     <- predict(glm2, newdata = data.frame(A = 0, dat[, c("x1", "x2", "x3")]), type="response")
+        ATE    <- mean((Y1) - mean(Y0))
+        return(ATE)
+    }
+    
+    # For misspecification of outcome model (i.e., unbias estimate)
+    double_robust_Y <- function(data, indices) {
+        dat    <-  data[indices,]
+        # Pscore
+        ps_mod <- glm(formula3, data=dat, family="binomial") # Model correctly specified
+        pscore <- ifelse(dat$A == 0, 1 - predict(ps_mod, type = "response"), predict(ps_mod, type = "response"))
+        dat$w  <- 1/pscore
+        # g-formula + IPW (using Horvitz-Thompson estimator with sampling weights)
+        if (sen == "large2") {
+            glm1   <- svyglm(formula1f, family="quasibinomial", 
+                             design = svydesign(~ 1, weights = ~ dat$w[dat$A==1], data = dat[dat$A==1,])) # Model misspecification
+            glm2   <- svyglm(formula1f, family="quasibinomial", 
+                             design = svydesign(~ 1, weights = ~ dat$w[dat$A==0], data = dat[dat$A==0,])) # Model misspecification
+            Y1     <- predict(glm1, newdata = data.frame(A = 1, dat[, c("x1", "x2", "x3")]), type="response")
+            Y0     <- predict(glm2, newdata = data.frame(A = 0, dat[, c("x1", "x2", "x3")]), type="response")
+            ATE    <- mean((Y1) - mean(Y0))
+            return(ATE)
+        } else {
+            return(NA)
+        }
+    }
+    # For misspecification of both treatment assignment and outcome models (i.e., Bias estimate)
+    double_robust_AY <- function(data, indices) {
+        dat    <-  data[indices,]
+        if (sen == "large2") {
+            # Pscore
+            ps_mod <- glm(formula3f, data=dat, family="binomial") # Model misspecification
+            pscore <- ifelse(dat$A == 0, 1 - predict(ps_mod, type = "response"), predict(ps_mod, type = "response"))
+            dat$w  <- 1/pscore
+            # g-formula + IPW (using Horvitz-Thompson estimator with sampling weights)
+            glm1   <- svyglm(formula1f, family="quasibinomial", 
+                             design = svydesign(~ 1, weights = ~ dat$w[dat$A==1], data = dat[dat$A==1,])) # Model misspecification
+            glm2   <- svyglm(formula1f, family="quasibinomial", 
+                             design = svydesign(~ 1, weights = ~ dat$w[dat$A==0], data = dat[dat$A==0,])) # Model misspecification
+            Y1     <- predict(glm1, newdata = data.frame(A = 1, dat[, c("x1", "x2", "x3")]), type="response")
+            Y0     <- predict(glm2, newdata = data.frame(A = 0, dat[, c("x1", "x2", "x3")]), type="response")
+            ATE    <- mean((Y1) - mean(Y0))
+            return(ATE)
+        } else {
+            return(NA)
+        }
+    }
+    DB_A <-  double_robust_A(data, indices=1:nrow(data))
+    DB_Y <-  double_robust_Y(data, indices=1:nrow(data))
+    DB_AY <- double_robust_AY(data, indices=1:nrow(data))
+    
+    
+    df <- data.frame(method = c("1.Regression adjustment", "2.Non-parametric g-form", 
+                                "3.Parametric g-form", "4.IPW", "5.DB-unbias1",
+                                "6.DB-unbias2", "7.DB-bias"),
+                     trueATE = rep(trueATE, 7),
+                     max_biasATE = rep(max_bias_ATE, 7),
+                     estATE = c(reg_adj, nonpar_gform, par_gform, IPW, DB_A, 
+                                DB_Y, DB_AY))
+    return(df)
+}
+
+
+
+#---------- Run the loop to calculate average bias
+
+# Set up scenarios and iterations
+scenarios <- c("small", "medium", "large", "large2")
+n_iter    <- 1000
+
+param_grid <- expand.grid(
+    scenario = scenarios,
+    iter     = 1:n_iter,
+    stringsAsFactors = FALSE
+)
+
+# Register parallel backend
+n_cores <- 12
+registerDoParallel(cores = n_cores)
+
+set.seed(12345)
+
+# Run simulations in parallel
+result_tab <- foreach(r = 1:nrow(param_grid),
+                      .combine = rbind,
+                      .packages = c("survey")) %dopar% {
+    
+    k <- param_grid$scenario[r]
+    i <- param_grid$iter[r]
+    
+    df_out <- doSimulation(n = 5000, sen = k)
+    df_out$scenario <- k
+    df_out$iter     <- i
+    
+    df_out
+}
+
+
+
+result_tab1 <- result_tab |> 
+    mutate(biasATE     = abs(trueATE - estATE),
+           bias_maxATE = abs(trueATE - max_biasATE))
+
+
+result_tab1 <- result_tab1 |> 
+    group_by(scenario, method) |>
+    summarise(trueATE_m         = mean(trueATE),
+              estATE_m          = mean(estATE),
+              biasATE_m         = mean(biasATE),
+              biasATE_MCMC_se   = sd(biasATE),
+              max_bias_estATE_m = mean(max_biasATE),
+              bias_maxATE_m     = mean(bias_maxATE)) |>
+    ungroup() |>
+    mutate(scenario = factor(scenario, levels = c("small", "medium", "large", "large2")))
+
+
+# Table for ATE
+tab1 <- result_tab1 |> select(scenario, method, trueATE_m, max_bias_estATE_m,
+                               bias_maxATE_m, estATE_m, biasATE_m)
+
+library(xtable)
+xtable(tab1, digits = 5)
+
+
